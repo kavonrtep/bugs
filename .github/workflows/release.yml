@@ -1,0 +1,60 @@
+name: Release binary
+
+on:
+  release:
+    types: [published]
+  # Manual test run: builds the same archive but only keeps it with the run.
+  workflow_dispatch:
+
+permissions:
+  contents: write # to attach files to the release
+
+jobs:
+  build:
+    # An old system on purpose: the binary needs at least the glibc it is
+    # built with.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      TAG: ${{ github.event.release.tag_name || 'test' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libegl-dev pkg-config
+
+      - name: Update Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Pack
+        run: |
+          name="bugs-${TAG//\//-}-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/bugs README.md LICENSE "dist/$name/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
+
+      - name: Keep with the test run
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: bugs-x86_64-linux
+          path: dist/*.tar.gz*
+          retention-days: 7

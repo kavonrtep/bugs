@@ -5,6 +5,11 @@ compositor with wlr-layer-shell). Clicks and keys pass through to your windows.
 
 ![Ants, cockroaches, centipedes, inchworms and a spider crawling over three open windows](docs/bugs.gif)
 
+Download a binary for 64-bit x86 Linux from the
+[releases](https://github.com/kavonrtep/bugs/releases), unpack it and run `./bugs`.
+Or build it yourself; this needs Rust and the development files of Wayland and EGL
+(`libwayland-dev libegl-dev` on Debian and Ubuntu):
+
     cargo build --release
     ./target/release/bugs --ants 60 --roaches 3 --spiders 2 --scale 1.2
     pkill -x bugs          # stop
