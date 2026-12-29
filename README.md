@@ -3,6 +3,8 @@
 Realistic ants, cockroaches, centipedes, inchworms and spiders crawling over your open windows on sway (or any
 compositor with wlr-layer-shell). Clicks and keys pass through to your windows.
 
+![Ants, cockroaches, centipedes, inchworms and a spider crawling over three open windows](docs/bugs.gif)
+
     cargo build --release
     ./target/release/bugs --ants 60 --roaches 3 --spiders 2 --scale 1.2
     pkill -x bugs          # stop
@@ -47,3 +49,7 @@ They are not visible over swaylock; a lock screen hides everything else.
 - `anatomy.rs` body shapes, colours and leg joints
 - `shader.frag` surface detail, light, hairs and shadows
 - `render.rs`, `main.rs` OpenGL and Wayland
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
