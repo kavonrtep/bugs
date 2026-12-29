@@ -1,0 +1,18 @@
+[package]
+name = "bugs"
+version = "0.1.0"
+edition = "2024"
+description = "Realistic ants, cockroaches, centipedes, inchworms and spiders crawling over your sway desktop"
+
+[dependencies]
+smithay-client-toolkit = { version = "0.21", default-features = false }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-egl = "0.32"
+khronos-egl = { version = "6", features = ["static"] }
+glow = "0.18"
+serde_json = "1"
+rustix = { version = "1", features = ["event"] }
+
+[profile.release]
+lto = "thin"
+strip = true
