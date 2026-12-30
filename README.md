@@ -28,7 +28,8 @@ borders, and cockroaches and centipedes slip under windows and peek out again. C
 with one underneath and it runs. This needs `SWAYSOCK`, which sway sets.
 
 Inchworms are seen from the side, so they walk on edges only: around windows and
-along the screen's border. Close the window under one and it falls off.
+along the screen's border. They go round corners and reach over to other edges
+close by. Close the window under one and it falls off.
 
 Spiders hunt the ants: they stalk, pounce and carry the catch off the screen.
 

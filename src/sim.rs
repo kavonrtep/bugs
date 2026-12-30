@@ -10,7 +10,7 @@ use crate::chain::{Chain, SECTIONS};
 use crate::collide::{self, Kind, Solid};
 use crate::gait::Gait;
 use crate::math::*;
-use crate::worm::{Home, Ledge, Worm};
+use crate::worm::{Home, Ledge, Terrain, Worm};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -700,6 +700,13 @@ impl World {
             .iter()
             .map(|w| w.visible().then(|| w.outline()))
             .collect();
+        // Edges that can be stepped on; small windows are left alone.
+        let longest = self.worms.iter().map(|w| w.len).fold(0.0, f32::max);
+        let windows = self.windows.iter();
+        let windows = windows.filter(|w| w.rect.w.min(w.rect.h) > 2.5 * longest);
+        let homes = windows.map(|w| Home::Window(w.id));
+        let homes = homes.chain((0..self.screens.len()).map(Home::Screen));
+        let ledges: Vec<_> = homes.filter_map(|h| Some((h, self.ledge(h)?))).collect();
         let mut worms = std::mem::take(&mut self.worms);
         for (i, w) in worms.iter_mut().enumerate() {
             // Distance to the nearest of the other inchworms.
@@ -733,12 +740,24 @@ impl World {
             let (home, len) = (w.home, w.len);
             let ledge = w.ledge;
             let now = apart(ledge.at(w.front()).0);
-            let ok = |s: f32| {
+            let ok = |on: Home, s: f32| {
                 // Don't walk into another one; moving away is fine.
-                let next = apart(ledge.at(s).0);
-                self.worm_can_walk(home, s, len) && (next > 0.9 * len || next >= now)
+                let Some(edge) = (if on == home {
+                    Some(ledge)
+                } else {
+                    self.ledge(on)
+                }) else {
+                    return false;
+                };
+                let next = apart(edge.at(s).0);
+                let clear = next > 0.9 * len || (on == home && next >= now);
+                clear && self.worm_can_walk(on, s, len)
             };
-            let stays = w.step(dt, scared, leave, &ok, &mut rng);
+            let land = Terrain {
+                ledges: &ledges,
+                ok: &ok,
+            };
+            let stays = w.step(dt, scared, leave, &land, &mut rng);
             self.rng = rng;
             let seen = [rear, middle, front]
                 .iter()
@@ -771,7 +790,7 @@ impl World {
         match home {
             Home::Window(id) => {
                 let index = self.windows.iter().position(|w| w.id == id);
-                index.is_some_and(|i| self.edge_at(i, s, len * 0.5).is_some())
+                index.is_some_and(|i| self.edge_at(i, s, len * 0.42).is_some())
             }
             Home::Screen(_) => true,
         }
@@ -783,7 +802,7 @@ impl World {
         let mut home = None;
         if self.rng.chance(0.75) {
             let big = |w: &Window| w.rect.w.min(w.rect.h) > 2.5 * len;
-            if let Some(e) = self.window_edge(None, len * 0.5, big) {
+            if let Some(e) = self.window_edge(None, len * 0.42, big) {
                 home = Some((Home::Window(e.window), e.point));
             }
         }
@@ -796,7 +815,7 @@ impl World {
         let ledge = self.ledge(home).unwrap();
         let s = ledge.rect.nearest_border(point).0;
         let dir = if self.rng.chance(0.5) { 1.0 } else { -1.0 };
-        w.until = self.time + self.rng.range(60.0, 200.0);
+        w.until = self.time + self.rng.range(120.0, 400.0);
         w.place(home, ledge, s, dir);
     }
 
@@ -2029,6 +2048,45 @@ mod tests {
         let (off, on) = (run(true), run(false));
         println!("overlapping pairs per frame: {off:.2} before, {on:.3} now");
         assert!(on < off * 0.1 && on < 0.15);
+    }
+
+    #[test]
+    fn inchworms_get_around() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
+        let run = |windows: Vec<Rect>| {
+            let mut cfg = quick(0, 0, 0);
+            cfg.worms = 1;
+            let mut w = World::new(&cfg, 3);
+            w.set_screens(vec![rect(0.0, 0.0, 1920.0, 1080.0)]);
+            let windows = windows.into_iter().zip(1..);
+            w.set_windows(windows.map(|(rect, id)| Window { id, rect }).collect());
+            // Per outing: number of different sides of windows and screen.
+            let (mut sides, mut outings, mut seen) = (0, 0, vec![]);
+            for _ in 0..60 * 3600 {
+                w.step(1.0 / 60.0);
+                let worm = &w.worms[0];
+                if !worm.visible() {
+                    outings += !seen.is_empty() as usize;
+                    sides += seen.len();
+                    seen.clear();
+                    continue;
+                }
+                let (_, up, _) = worm.ledge.at(worm.front());
+                let side = (worm.home, up.x as i32, up.y as i32);
+                if !seen.contains(&side) {
+                    seen.push(side);
+                }
+            }
+            sides as f32 / outings as f32
+        };
+        let float = run(vec![rect(500.0, 300.0, 800.0, 450.0)]);
+        let tiles = run(vec![
+            rect(0.0, 0.0, 960.0, 1080.0),
+            rect(960.0, 0.0, 960.0, 540.0),
+            rect(960.0, 540.0, 960.0, 540.0),
+        ]);
+        println!("inchworm sides per outing: {float:.1} floating, {tiles:.1} tiled");
+        assert!(float > 2.0 && tiles > 2.0);
     }
 
     #[test]

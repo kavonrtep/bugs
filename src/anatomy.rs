@@ -546,7 +546,7 @@ pub fn draw_worm(worm: &Worm, out: &mut Vec<Prim>) {
     let curve = worm.curve();
     let n = curve.len() - 1;
     let dir = |i: usize| (curve[(i + 1).min(n)] - curve[i.saturating_sub(1)]).angle();
-    let belly = worm.belly;
+    let side = |i: usize| worm.belly_at(i as f32 / n as f32);
 
     // Three small pointed legs behind the head, two stout grippers at the
     // rear, all on the belly side.
@@ -557,6 +557,7 @@ pub fn draw_worm(worm: &Worm, out: &mut Vec<Prim>) {
         (3, 0.10, 0.62, 0.030, 0.88),
         (0, 0.15, 0.62, 0.032, 0.88),
     ] {
+        let belly = side(i);
         let along = V2::from_angle(dir(i));
         let down = along.perp() * belly;
         let hip = curve[i] + down * (0.55 * radius);
@@ -571,10 +572,11 @@ pub fn draw_worm(worm: &Worm, out: &mut Vec<Prim>) {
         let r = (radius * plump(i), radius * plump(i + 1));
         pen.limb((curve[i], z), (curve[i + 1], z), r, skin, CATERPILLAR, 0.0);
         // The shader needs to know which side is the belly.
-        pen.out.last_mut().unwrap().seed = belly;
+        pen.out.last_mut().unwrap().seed = side(i);
     }
 
     let look = dir(n);
+    let belly = side(n);
     let head = |x: f32, y: f32| (to_world(curve[n], look, v2(x, y * belly) * l), z);
     let head_color = tint([skin[0] * 1.15, skin[1] * 0.85, skin[2]], 0.8);
     let half = (0.046 * l, 0.049 * l);
@@ -609,7 +611,7 @@ pub fn draw_worm(worm: &Worm, out: &mut Vec<Prim>) {
     );
 
     // Behind its window's edge it can't be seen.
-    if !worm.ledge.inside && !worm.falling() {
+    if !worm.ledge.inside && !worm.falling() && !worm.crossing() {
         let Rect { x, y, w, h } = worm.ledge.rect;
         for prim in &mut out[first..] {
             prim.cover = [x, y, x + w, y + h];

@@ -1,7 +1,7 @@
 //! Inchworm, seen from the side. It lives on edges only: around a window or
 //! along the inside of a screen. The rear grips next to the front, which
 //! pushes the middle up into a loop, then the front stretches ahead until the
-//! body lies flat.
+//! body lies flat. Where another edge is close it reaches over and climbs on.
 
 use std::f32::consts::PI;
 
@@ -15,7 +15,7 @@ pub enum Home {
     Screen(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Ledge {
     pub rect: Rect,
     /// Standing on the inner side, as on a screen edge.
@@ -28,6 +28,68 @@ impl Ledge {
         let (p, out) = self.rect.border(s);
         (p, if self.inside { -out } else { out }, out.perp())
     }
+
+    /// Direction of growing `s`, given the way up.
+    fn along(&self, up: V2) -> V2 {
+        up.perp() * if self.inside { -1.0 } else { 1.0 }
+    }
+
+    /// Where the resting body of an inchworm runs at a position on the edge,
+    /// and the way up. Corners are rounded off by a quarter circle.
+    fn ground(&self, s: f32, len: f32) -> (V2, V2) {
+        let (rect, inside) = (self.rect, self.inside);
+        let height = 1.5 * RADIUS * len;
+        // Border on each side of a corner that belongs to the bend.
+        let bend = len * if inside { 0.22 } else { 0.06 };
+        let round = rect.perimeter();
+        let s = s.rem_euclid(round);
+        for corner in [0.0, rect.w, rect.w + rect.h, round - rect.h, round] {
+            let c = s - corner;
+            if c.abs() < bend {
+                let (before, after) = (rect.border(corner - bend), rect.border(corner + bend));
+                let turn = (c / bend + 1.0) * PI / 4.0;
+                let out = before.1 * turn.cos() + after.1 * turn.sin();
+                let center = before.0 - before.1 * bend;
+                return if inside {
+                    (center + out * (bend - height), -out)
+                } else {
+                    (center + out * (bend + height), out)
+                };
+            }
+        }
+        let (p, up, _) = self.at(s);
+        (p + up * height, up)
+    }
+}
+
+/// What there is to walk on.
+pub struct Terrain<'a> {
+    pub ledges: &'a [(Home, Ledge)],
+    /// Whether a spot on an edge can be walked on.
+    pub ok: &'a dyn Fn(Home, f32) -> bool,
+}
+
+/// A foothold on another edge, and the direction to go on in.
+#[derive(Clone, Copy)]
+struct Hop {
+    home: Home,
+    ledge: Ledge,
+    s: f32,
+    dir: f32,
+    /// The edges meet at an angle instead of running side by side.
+    junction: bool,
+}
+
+/// On the way from one edge to another.
+struct Crossing {
+    from: (Home, Ledge),
+    to: Hop,
+    /// Body at the start, and stretched between both edges.
+    start: Vec<V2>,
+    bridge: Vec<V2>,
+    /// The way up in the middle of the bridge and on the new edge.
+    ups: [V2; 2],
+    belly: [f32; 2],
 }
 
 enum Stage {
@@ -59,6 +121,10 @@ enum Stage {
         time: f32,
     },
     Rest(f32),
+    /// Putting the front on another edge.
+    Over,
+    /// Pulling the rear after it.
+    Follow,
     /// Lost its hold.
     Fall {
         speed: f32,
@@ -74,8 +140,8 @@ pub struct Worm {
     pub home: Home,
     pub ledge: Ledge,
     /// Which side of the body has the legs, as a factor for `perp`. Passes
-    /// through 0 while it twists round to turn back.
-    pub belly: f32,
+    /// through 0 while it twists round. Rear and front.
+    belly: [f32; 2],
     /// Where rear and front hold on, measured along the edge.
     rear: f32,
     front: f32,
@@ -84,7 +150,9 @@ pub struct Worm {
     dir: f32,
     /// 0 out in the open, 1 completely behind the edge.
     sunk: f32,
-    drop: f32,
+    crossing: Option<Crossing>,
+    /// Steps since it changed to this edge.
+    steps: u32,
     stage: Stage,
     t: f32,
     /// Centre line from rear to front, worked out once per step.
@@ -96,12 +164,59 @@ const STRETCHED: f32 = 1.0;
 const GATHERED: f32 = 0.54;
 /// Part at each end that stays flat on the edge while the middle rises.
 const FLAT: f32 = 0.15;
+/// Thickness of the body.
+const RADIUS: f32 = 0.050;
 /// Pieces of the drawn body.
 const N: usize = 18;
 
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Seconds for each half of a crossing.
+const OVER: f32 = 1.2;
+const FOLLOW: f32 = 1.0;
+
+/// Side of the legs when they point down, away from "up".
+fn belly_side(ledge: &Ledge, s: f32, dir: f32) -> f32 {
+    let (_, up, along) = ledge.at(s);
+    if (along * dir).perp().dot(up) < 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Brings a line to the given length: bends it upwards if it is too short,
+/// draws it in towards the point `hold` if it is too long.
+fn fit(line: Vec<V2>, up: V2, len: f32, hold: usize) -> Vec<V2> {
+    let now = length(&line);
+    if now > len {
+        let fixed = line[hold];
+        return line
+            .iter()
+            .map(|&p| fixed + (p - fixed) * (len / now))
+            .collect();
+    }
+    let last = (line.len() - 1) as f32;
+    let bent = |loft: f32| -> Vec<V2> {
+        let arch = |i: usize| (i as f32 / last * PI).sin().powi(2) * loft;
+        line.iter()
+            .enumerate()
+            .map(|(i, &p)| p + up * arch(i))
+            .collect()
+    };
+    let (mut low, mut high) = (0.0, len);
+    for _ in 0..12 {
+        let mid = 0.5 * (low + high);
+        if length(&bent(mid)) < len {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    evenly(&bent(low))
 }
 
 impl Worm {
@@ -122,13 +237,14 @@ impl Worm {
                 rect,
                 inside: false,
             },
-            belly: 1.0,
+            belly: [1.0; 2],
             rear: 0.0,
             front: 0.0,
             lift: V2::default(),
             dir: 1.0,
             sunk: 1.0,
-            drop: 0.0,
+            crossing: None,
+            steps: 0,
             stage: Stage::Emerge,
             t: 0.0,
             curve: vec![V2::default(); N + 1],
@@ -148,9 +264,19 @@ impl Worm {
         matches!(self.stage, Stage::Fall { .. })
     }
 
+    /// Between two edges.
+    pub fn crossing(&self) -> bool {
+        self.crossing.is_some()
+    }
+
+    /// See `belly`, at a place from rear (0) to front (1).
+    pub fn belly_at(&self, u: f32) -> f32 {
+        self.belly[0] + (self.belly[1] - self.belly[0]) * u
+    }
+
     /// Thickness is given by the radius.
     pub fn radius(&self) -> f32 {
-        0.050 * self.len
+        RADIUS * self.len
     }
 
     pub fn curve(&self) -> &[V2] {
@@ -168,25 +294,18 @@ impl Worm {
         self.front = s;
         self.rear = s - dir * GATHERED * self.len;
         self.lift = V2::default();
-        (self.sunk, self.drop) = (1.0, 0.0);
-        self.belly = self.belly_side();
+        self.sunk = 1.0;
+        self.crossing = None;
+        self.steps = 0;
+        self.belly = [belly_side(&self.ledge, self.front, self.dir); 2];
         self.enter(Stage::Emerge);
         self.curve = self.shape();
     }
 
     pub fn fall(&mut self) {
         if !self.falling() {
+            self.crossing = None;
             self.enter(Stage::Fall { speed: 0.0 });
-        }
-    }
-
-    fn belly_side(&self) -> f32 {
-        // Legs point down, away from "up".
-        let (_, up, along) = self.ledge.at(self.front);
-        if (along * self.dir).perp().dot(up) < 0.0 {
-            1.0
-        } else {
-            -1.0
         }
     }
 
@@ -195,56 +314,185 @@ impl Worm {
         self.t = 0.0;
     }
 
-    /// The next stretch: ahead if the edge goes on, otherwise back, or behind
-    /// the edge if there is no way at all.
-    fn go(&mut self, ok: &dyn Fn(f32) -> bool, rng: &mut Rng) {
-        let step = STRETCHED * self.len;
-        let open = |dir: f32| (1..=3).all(|k| ok(self.rear + dir * step * k as f32 / 3.0));
-        let back = !open(self.dir) || (rng.chance(0.04) && open(-self.dir));
-        if back && !open(-self.dir) {
-            self.enter(Stage::Sink);
-            return;
+    /// The next stretch: ahead if the edge goes on, over to another edge,
+    /// back, or behind the edge if there is no way at all.
+    fn go(&mut self, land: &Terrain, rng: &mut Rng) {
+        let (home, rear, len) = (self.home, self.rear, self.len);
+        let open = |way: f32| (1..=3).all(|k| (land.ok)(home, rear + way * k as f32 / 3.0));
+        // Shorter steps where the edge ends soon.
+        let ahead = [1.0, 0.85, 0.72].map(|k| self.dir * k * STRETCHED * len);
+        let ahead = ahead.into_iter().find(|&way| open(way));
+        let back = -self.dir * STRETCHED * len;
+        self.steps += 1;
+        if let Some(hop) = self.find_hop(land, rng) {
+            let chance = match ahead {
+                None => 0.9,
+                _ if self.steps < 4 => 0.0,
+                _ if hop.junction => 0.3,
+                _ => 0.08,
+            };
+            if rng.chance(chance) {
+                self.cross(hop);
+                return;
+            }
         }
-        if back {
-            self.dir = -self.dir;
-        }
+        let (way, high) = match ahead {
+            Some(way) if !(rng.chance(0.01) && open(back)) => (way, false),
+            _ if open(back) => (back, true),
+            _ => {
+                self.enter(Stage::Sink);
+                return;
+            }
+        };
+        self.dir = way.signum();
         // Corners take up some of the length.
-        let mut to = self.rear + self.dir * step;
-        while length(&self.path(to)) > 1.005 * self.len {
-            to -= self.dir * 0.04 * self.len;
+        let mut to = rear + way;
+        while length(&self.path(to)) > 1.005 * len {
+            to -= self.dir * 0.04 * len;
         }
         self.enter(Stage::Reach {
             from: self.front,
             lift: self.lift,
             to,
-            high: back,
-            belly: self.belly,
+            high,
+            belly: self.belly[0],
         });
     }
 
-    /// `ok` tells whether a spot on the edge can be walked on. Returns false
-    /// once it is gone from view.
+    /// Looks for a foothold on another edge within reach of the front.
+    fn find_hop(&self, land: &Terrain, rng: &mut Rng) -> Option<Hop> {
+        let len = self.len;
+        let (foot, up) = self.ledge.ground(self.rear, len);
+        let heading = self.ledge.along(up) * self.dir;
+        let mut best: Option<(f32, Hop)> = None;
+        for &(home, ledge) in land.ledges.iter().filter(|l| l.0 != self.home) {
+            let (near, distance) = ledge.rect.nearest_border(foot);
+            if distance > len {
+                continue;
+            }
+            for k in -6..=6 {
+                let s = near + k as f32 * 0.15 * len;
+                let (p, up) = ledge.ground(s, len);
+                let (way, along) = (p - foot, ledge.along(up));
+                let far = way.len() / len;
+                if !(0.45..=0.92).contains(&far) {
+                    continue;
+                }
+                let way = way.norm();
+                let dir = if way.dot(along) < 0.0 { -1.0 } else { 1.0 };
+                // Neither doubling back nor landing square on the edge.
+                if way.dot(heading) < -0.2 || way.dot(along).abs() < 0.25 {
+                    continue;
+                }
+                let spots = [0.0, -GATHERED, 0.5];
+                if !spots.iter().all(|x| (land.ok)(home, s + dir * x * len)) {
+                    continue;
+                }
+                let twist = belly_side(&ledge, s, dir) * self.belly[1] < 0.0;
+                let score = 0.3 * rng.f() - (far - 0.8).abs() - if twist { 0.3 } else { 0.0 };
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    let junction = heading.dot(along).abs() < 0.7;
+                    let hop = Hop {
+                        home,
+                        ledge,
+                        s,
+                        dir,
+                        junction,
+                    };
+                    best = Some((score, hop));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    fn cross(&mut self, to: Hop) {
+        let len = self.len;
+        let (a, up_a) = self.ledge.ground(self.rear, len);
+        let (b, up_b) = to.ledge.ground(to.s, len);
+        let reach = 0.35 * (b - a).len();
+        let a1 = a + self.ledge.along(up_a) * (self.dir * reach);
+        let b1 = b - to.ledge.along(up_b) * (to.dir * reach);
+        let line = (0..=N).map(|i| {
+            let t = i as f32 / N as f32;
+            let (p, q, r) = (a.lerp(a1, t), a1.lerp(b1, t), b1.lerp(b, t));
+            p.lerp(q, t).lerp(q.lerp(r, t), t)
+        });
+        let mut up = up_a + up_b;
+        if up.len() < 0.5 {
+            // Edges facing each other.
+            up = (b - a).perp();
+            up = if up.dot(up_a) < 0.0 { -up } else { up };
+        }
+        let up = up.norm();
+        self.crossing = Some(Crossing {
+            from: (self.home, self.ledge),
+            to,
+            start: self.curve.clone(),
+            bridge: fit(line.collect(), up, len, 0),
+            ups: [up, up_b],
+            belly: [self.belly[0], belly_side(&to.ledge, to.s, to.dir)],
+        });
+        self.enter(Stage::Over);
+    }
+
+    /// Centre line while crossing.
+    fn crossing_shape(&self, c: &Crossing) -> Vec<V2> {
+        let over = matches!(self.stage, Stage::Over);
+        let e = smooth(self.t / if over { OVER } else { FOLLOW });
+        let arc = (e * PI).sin() * self.len;
+        let (from, to, up, hold) = if over {
+            (&c.start, c.bridge.clone(), c.ups[0], 0)
+        } else {
+            // Turned evenly, or the loop would flip over at once.
+            let old = c.ups[0].angle();
+            let up = V2::from_angle(old + wrap(c.ups[1].angle() - old) * e);
+            (&c.bridge, self.shape(), up, N)
+        };
+        let line = from.iter().zip(&to).enumerate().map(|(i, (a, b))| {
+            let u = i as f32 / N as f32;
+            // The end that moves is lifted off its edge.
+            let lift = if over {
+                0.12 * smooth(u)
+            } else {
+                0.10 * smooth(1.0 - u)
+            };
+            a.lerp(*b, e) + up * (arc * lift)
+        });
+        fit(line.collect(), up, self.len, hold)
+    }
+
+    /// Returns false once it is gone from view.
     pub fn step(
         &mut self,
         dt: f32,
         scared: bool,
         leave: bool,
-        ok: &dyn Fn(f32) -> bool,
+        land: &Terrain,
         rng: &mut Rng,
     ) -> bool {
-        let stays = self.act(dt, scared, leave, ok, rng);
-        self.curve = self.shape();
+        if let Some(c) = &self.crossing {
+            // One of the windows moved or closed.
+            let there = |e: (Home, Ledge)| land.ledges.contains(&e);
+            if !there(c.from) || !there((c.to.home, c.to.ledge)) {
+                self.fall();
+            }
+        }
+        let stays = self.act(dt, scared, leave, land, rng);
+        if let Stage::Fall { speed } = self.stage {
+            for p in &mut self.curve {
+                p.y += speed * dt;
+            }
+        } else {
+            self.curve = match &self.crossing {
+                Some(c) => self.crossing_shape(c),
+                None => self.shape(),
+            };
+        }
         stays
     }
 
-    fn act(
-        &mut self,
-        dt: f32,
-        scared: bool,
-        leave: bool,
-        ok: &dyn Fn(f32) -> bool,
-        rng: &mut Rng,
-    ) -> bool {
+    fn act(&mut self, dt: f32, scared: bool, leave: bool, land: &Terrain, rng: &mut Rng) -> bool {
         self.t += dt;
         let (t, len) = (self.t, self.len);
         // Offset that holds the front end up at an angle to the edge.
@@ -266,7 +514,7 @@ impl Worm {
             Stage::Emerge => {
                 self.sunk = 1.0 - smooth(t / 2.4);
                 if t > 2.6 {
-                    self.go(ok, rng);
+                    self.go(land, rng);
                 }
             }
             Stage::Sink => {
@@ -277,16 +525,29 @@ impl Worm {
                 let e = smooth((t - 0.1) / 0.6);
                 self.rear = from + (self.front - self.dir * GATHERED * len - from) * e;
                 if t > 0.75 {
-                    let lift = self.lift;
-                    match rng.f() {
-                        _ if leave || !ok(self.front) => self.enter(Stage::Sink),
-                        x if x < 0.14 => {
-                            let time = rng.range(1.6, 3.6);
-                            self.enter(Stage::Search { lift, time });
-                        }
-                        x if x < 0.22 => self.enter(Stage::Rest(rng.range(0.5, 3.0))),
-                        _ => self.go(ok, rng),
-                    }
+                    self.gathered(leave, land, rng);
+                }
+            }
+            Stage::Over => {
+                let c = self.crossing.as_ref().unwrap();
+                let (to, [old, new]) = (c.to, c.belly);
+                self.belly[1] = old + (new - old) * smooth(t / OVER * 1.3 - 0.2);
+                if t > OVER {
+                    (self.home, self.ledge) = (to.home, to.ledge);
+                    (self.front, self.dir) = (to.s, to.dir);
+                    self.rear = to.s - to.dir * GATHERED * len;
+                    self.lift = V2::default();
+                    self.steps = 0;
+                    self.enter(Stage::Follow);
+                }
+            }
+            Stage::Follow => {
+                let [old, new] = self.crossing.as_ref().unwrap().belly;
+                self.belly[0] = old + (new - old) * smooth(t / FOLLOW);
+                if t > FOLLOW {
+                    self.belly = [new; 2];
+                    self.crossing = None;
+                    self.gathered(leave, land, rng);
                 }
             }
             Stage::Reach {
@@ -304,11 +565,12 @@ impl Worm {
                 self.lift = lift * (1.0 - e) + up * (arc * len);
                 if high {
                     // Twists over so that the legs come down first.
-                    self.belly = belly + (self.belly_side() - belly) * smooth(t / time * 1.4 - 0.2);
+                    let side = belly_side(&self.ledge, self.front, self.dir);
+                    self.belly = [belly + (side - belly) * smooth(t / time * 1.4 - 0.2); 2];
                 }
                 if t > time {
                     self.lift = V2::default();
-                    self.belly = self.belly_side();
+                    self.belly = [belly_side(&self.ledge, self.front, self.dir); 2];
                     self.enter(Stage::Gather { from: self.rear });
                 }
             }
@@ -316,7 +578,7 @@ impl Worm {
                 let angle = 1.05 + 0.50 * (t * 2.3).sin() + 0.14 * (t * 5.1).sin();
                 self.lift = lift.lerp(raised(self, angle), smooth(t / 0.7));
                 if t > time {
-                    self.go(ok, rng);
+                    self.go(land, rng);
                 }
             }
             Stage::Freeze { lift, time } => {
@@ -325,17 +587,16 @@ impl Worm {
                     if scared {
                         self.t = 0.35; // Not yet.
                     } else {
-                        self.go(ok, rng);
+                        self.go(land, rng);
                     }
                 }
             }
             Stage::Rest(time) => {
                 if t > time {
-                    self.go(ok, rng);
+                    self.go(land, rng);
                 }
             }
             Stage::Fall { speed } => {
-                self.drop += speed * dt;
                 self.stage = Stage::Fall {
                     speed: speed + 1500.0 * dt,
                 };
@@ -344,37 +605,26 @@ impl Worm {
         true
     }
 
-    /// Where the resting body runs at a position on the edge, and the way up.
-    /// Corners are rounded off by a quarter circle.
-    fn ground(&self, s: f32) -> (V2, V2) {
-        let (rect, inside) = (self.ledge.rect, self.ledge.inside);
-        let height = 1.5 * self.radius();
-        // Border on each side of a corner that belongs to the bend.
-        let bend = self.len * if inside { 0.22 } else { 0.06 };
-        let round = rect.perimeter();
-        let s = s.rem_euclid(round);
-        for corner in [0.0, rect.w, rect.w + rect.h, round - rect.h, round] {
-            let c = s - corner;
-            if c.abs() < bend {
-                let (before, after) = (rect.border(corner - bend), rect.border(corner + bend));
-                let turn = (c / bend + 1.0) * PI / 4.0;
-                let out = before.1 * turn.cos() + after.1 * turn.sin();
-                let center = before.0 - before.1 * bend;
-                return if inside {
-                    (center + out * (bend - height), -out)
-                } else {
-                    (center + out * (bend + height), out)
-                };
+    /// Rear pulled up, what next?
+    fn gathered(&mut self, leave: bool, land: &Terrain, rng: &mut Rng) {
+        let lift = self.lift;
+        match rng.f() {
+            _ if leave || !(land.ok)(self.home, self.front) => self.enter(Stage::Sink),
+            x if x < 0.10 => {
+                let time = rng.range(1.6, 3.6);
+                self.enter(Stage::Search { lift, time });
             }
+            x if x < 0.16 => self.enter(Stage::Rest(rng.range(0.5, 3.0))),
+            _ => self.go(land, rng),
         }
-        let (p, up, _) = self.ledge.at(s);
-        (p + up * height, up)
     }
 
     /// The line along the edge from the rear to a place for the front.
     fn path(&self, front: f32) -> Vec<V2> {
         let at = |i: usize| self.rear + (front - self.rear) * i as f32 / N as f32;
-        (0..=N).map(|i| self.ground(at(i)).0).collect()
+        (0..=N)
+            .map(|i| self.ledge.ground(at(i), self.len).0)
+            .collect()
     }
 
     /// Climbing out or sinking away, so partly behind the edge.
@@ -387,8 +637,8 @@ impl Worm {
     fn shape(&self) -> Vec<V2> {
         let len = self.len;
         let span = self.front - self.rear;
-        let (_, up) = self.ground(self.rear + 0.5 * span);
-        let shift = up * (-0.8 * len * self.sunk) + v2(0.0, self.drop);
+        let (_, up) = self.ledge.ground(self.rear + 0.5 * span, len);
+        let shift = up * (-0.8 * len * self.sunk);
         // Walking, both ends lie flat and only the middle rises; when the
         // front is up in the air the whole body bends.
         let raised = smooth((self.lift.len() / len - 0.06) / 0.25);
@@ -411,7 +661,7 @@ impl Worm {
         let ground: Vec<(V2, f32, f32)> = (0..=FINE)
             .map(|i| {
                 let (u, x, t) = spread(i);
-                (self.ground(self.rear + span * x).0 + shift, u, t)
+                (self.ledge.ground(self.rear + span * x, len).0 + shift, u, t)
             })
             .collect();
         // The front can't be further away than the body is long.
@@ -437,11 +687,11 @@ impl Worm {
             .map(|(p, g)| (p, g.2))
             .collect();
         // The loop is a little wider above than at its foot.
-        let along = up.perp() * if self.ledge.inside { -1.0 } else { 1.0 };
+        let along = self.ledge.along(up);
         let bulge = along * (-0.08 * (span / (0.2 * len)).clamp(-1.0, 1.0));
         // The body never passes through its edge: it presses against the next
         // wall in a corner of the screen, and against a window's outside.
-        let solid = self.sunk == 0.0 && !self.falling();
+        let solid = self.sunk == 0.0;
         let (r, gap) = (self.ledge.rect, self.radius());
         let keep_in = |p: V2| {
             if !solid {
@@ -506,6 +756,11 @@ fn length(pts: &[V2]) -> f32 {
 mod tests {
     use super::*;
 
+    const FREE: Terrain = Terrain {
+        ledges: &[],
+        ok: &|_, _| true,
+    };
+
     fn worm(rect: Rect, inside: bool) -> Worm {
         let mut w = Worm::new(70.0, 0.3, 0.0);
         w.place(Home::Window(1), Ledge { rect, inside }, 200.0, 1.0);
@@ -526,7 +781,7 @@ mod tests {
             let (mut low, mut high) = (w.front, w.front);
             let (mut short, mut long) = (f32::MAX, 0.0f32);
             for _ in 0..60 * 600 {
-                assert!(w.step(1.0 / 60.0, false, false, &|_| true, &mut rng));
+                assert!(w.step(1.0 / 60.0, false, false, &FREE, &mut rng));
                 (low, high) = (low.min(w.front), high.max(w.front));
                 if w.sunk > 0.0 {
                     continue;
@@ -559,7 +814,7 @@ mod tests {
         w.place(w.home, w.ledge, 4500.0, 1.0);
         let (mut flat, mut humps) = (0, 0);
         for _ in 0..60 * 60 {
-            w.step(1.0 / 60.0, false, false, &|_| true, &mut rng);
+            w.step(1.0 / 60.0, false, false, &FREE, &mut rng);
             let Stage::Gather { .. } = w.stage else {
                 continue;
             };
@@ -597,11 +852,72 @@ mod tests {
         let mut turns = 0;
         for _ in 0..60 * 300 {
             let dir = w.dir;
-            let ok = |s: f32| (50.0..500.0).contains(&s);
-            assert!(w.step(1.0 / 60.0, false, false, &ok, &mut rng));
+            let ok = |_: Home, s: f32| (50.0..500.0).contains(&s);
+            let land = Terrain {
+                ledges: &[],
+                ok: &ok,
+            };
+            assert!(w.step(1.0 / 60.0, false, false, &land, &mut rng));
             turns += (w.dir != dir) as usize;
             assert!((40.0..510.0).contains(&w.front));
         }
         assert!(turns > 4);
+    }
+
+    #[test]
+    fn steps_over_to_a_close_edge() {
+        // Two windows side by side on a screen, close to its bottom.
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
+        let window = |rect| Ledge {
+            rect,
+            inside: false,
+        };
+        let screen = Ledge {
+            rect: r(0.0, 0.0, 1000.0, 600.0),
+            inside: true,
+        };
+        let ledges = [
+            (Home::Window(1), window(r(100.0, 200.0, 380.0, 380.0))),
+            (Home::Window(2), window(r(500.0, 200.0, 380.0, 380.0))),
+            (Home::Screen(0), screen),
+        ];
+        // No room below the windows.
+        let ok = |home: Home, s: f32| {
+            let ledge = ledges.iter().find(|l| l.0 == home).unwrap().1;
+            let (p, up, _) = ledge.at(s);
+            ledge.inside || screen.rect.distance(p + up * 35.0) == 0.0
+        };
+        let land = Terrain {
+            ledges: &ledges,
+            ok: &ok,
+        };
+        let mut rng = Rng::new(6);
+        let mut w = Worm::new(70.0, 0.3, 0.0);
+        w.place(Home::Window(1), ledges[0].1, 200.0, 1.0);
+        let (mut visits, mut home) = ([0; 3], w.home);
+        let (mut jump, mut short, mut long) = (0.0f32, f32::MAX, 0.0f32);
+        for _ in 0..60 * 1800 {
+            let before = w.curve().to_vec();
+            if !w.step(1.0 / 60.0, false, false, &land, &mut rng) {
+                w.place(Home::Window(1), ledges[0].1, 200.0, 1.0);
+                home = w.home;
+                continue;
+            }
+            for (a, b) in before.iter().zip(w.curve()) {
+                jump = jump.max((*a - *b).len());
+            }
+            if w.crossing() {
+                let l = length(w.curve());
+                (short, long) = (short.min(l), long.max(l));
+            }
+            if w.home != home {
+                home = w.home;
+                visits[ledges.iter().position(|l| l.0 == home).unwrap()] += 1;
+            }
+        }
+        println!("inchworm crossed to {visits:?}, length {short:.1}..{long:.1} of 70");
+        println!("inchworm moves at most {jump:.1} px per frame");
+        assert!(visits.iter().all(|&n| n >= 3), "{visits:?}");
+        assert!(short > 63.0 && long < 72.0 && jump < 7.0);
     }
 }
