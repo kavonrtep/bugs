@@ -30,6 +30,7 @@ pub enum Kind {
     Runner,
     Spider,
     Worm,
+    Fly,
     /// Mid-pounce; passes over ants.
     Pouncing,
 }

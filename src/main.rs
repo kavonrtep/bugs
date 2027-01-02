@@ -1,6 +1,7 @@
 mod anatomy;
 mod chain;
 mod collide;
+mod fly;
 mod gait;
 mod math;
 mod power;
@@ -43,13 +44,14 @@ use render::Renderer;
 use sim::{Config, Rect, Window, World};
 
 const HELP: &str = "\
-bugs - ants, cockroaches, centipedes, inchworms and spiders crawling over your sway desktop
+bugs - ants, cockroaches, centipedes, inchworms, flies and spiders crawling over your sway desktop
 
 Usage: bugs [options]
   --ants N       number of ants (default 40)
   --roaches N    number of cockroaches (default 2)
   --centipedes N  number of centipedes (default 1)
   --worms N      number of inchworms (default 1)
+  --flies N      number of flies (default 2)
   --spiders N    number of spiders (default 1)
   --scale X      critter size multiplier (default 1.0)
   --edge PCT     strength of the light outline that makes them stand out on
@@ -299,11 +301,18 @@ impl App {
         for worm in self.world.worms.iter().filter(|w| w.visible()) {
             anatomy::draw_worm(worm, &mut self.prims);
         }
+        for fly in self.world.flies.iter().filter(|f| f.grounded()) {
+            anatomy::draw_fly(fly, &mut self.prims);
+        }
         for runner in self.world.runners.iter().filter(|r| r.visible()) {
             anatomy::draw_runner(runner, &mut self.prims);
         }
         for spider in self.world.spiders.iter().filter(|s| s.visible()) {
             anatomy::draw_spider(spider, &mut self.prims);
+        }
+        // In the air they are above all the others.
+        for fly in self.world.flies.iter().filter(|f| f.flying()) {
+            anatomy::draw_fly(fly, &mut self.prims);
         }
         let gl = &self.gl;
         gl.egl
@@ -493,11 +502,12 @@ impl ProvidesRegistryState for App {
 delegate_registry!(App);
 smithay_client_toolkit::delegate_dispatch2!(App);
 
-const OPTIONS: [&str; 10] = [
+const OPTIONS: [&str; 11] = [
     "--ants",
     "--roaches",
     "--centipedes",
     "--worms",
+    "--flies",
     "--spiders",
     "--scale",
     "--edge",
@@ -512,6 +522,7 @@ fn parse_args() -> Result<Config, String> {
         roaches: 2,
         centipedes: 1,
         worms: 1,
+        flies: 2,
         spiders: 1,
         scale: 1.0,
         warm: 0.0,
@@ -548,6 +559,7 @@ fn parse_args() -> Result<Config, String> {
             "--ants" => cfg.ants = set(1000.0)? as usize,
             "--centipedes" => cfg.centipedes = set(100.0)? as usize,
             "--worms" => cfg.worms = set(100.0)? as usize,
+            "--flies" => cfg.flies = set(100.0)? as usize,
             "--roaches" => cfg.roaches = set(100.0)? as usize,
             "--spiders" => cfg.spiders = set(100.0)? as usize,
             "--scale" => cfg.scale = set(20.0)?.max(0.2),

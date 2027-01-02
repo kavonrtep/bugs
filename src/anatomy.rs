@@ -2,6 +2,7 @@
 //! of body length; x is forward, y is to the right, z is height.
 
 use crate::chain::Chain;
+use crate::fly::Fly;
 use crate::gait::{GaitSpec, LegSpec, to_world};
 use crate::math::*;
 use crate::sim::{Ant, Body, Rect, Runner, Spider};
@@ -48,6 +49,11 @@ const PRONOTUM: f32 = 6.0;
 const CRUMB: f32 = 7.0;
 const CATERPILLAR: f32 = 8.0;
 const PLATE: f32 = 9.0;
+const CLEAR_WING: f32 = 10.0;
+/// A wing beating too fast to see.
+const WING_BLUR: f32 = 11.0;
+const FLY_THORAX: f32 = 12.0;
+const FLY_ABDOMEN: f32 = 13.0;
 
 type Color = [f32; 3];
 
@@ -131,6 +137,30 @@ pub fn roach_gait(l: f32) -> GaitSpec {
         duty: 0.56,
         lift: 0.05 * l,
         max_swing: 0.12,
+        legs,
+    }
+}
+
+pub fn fly_gait(l: f32) -> GaitSpec {
+    let mut legs = vec![];
+    for side in [-1.0, 1.0] {
+        let other = if side > 0.0 { 0.5 } else { 0.0 };
+        for (i, (hx, fx, fy)) in [(0.22, 0.52, 0.30), (0.12, 0.08, 0.47), (0.03, -0.42, 0.36)]
+            .into_iter()
+            .enumerate()
+        {
+            legs.push(LegSpec {
+                hip: v2(hx, 0.09 * side) * l,
+                rest: v2(fx, fy * side) * l,
+                offset: (other + 0.5 * (i % 2) as f32 + 0.03 * i as f32).fract(),
+            });
+        }
+    }
+    GaitSpec {
+        stride: 0.8 * l,
+        duty: 0.58,
+        lift: 0.08 * l,
+        max_swing: 0.09,
         legs,
     }
 }
@@ -923,6 +953,188 @@ pub fn draw_spider(sp: &Spider, out: &mut Vec<Prim>) {
                 0.0,
                 1.6,
             );
+        }
+    }
+}
+
+pub fn draw_fly(fly: &Fly, out: &mut Vec<Prim>) {
+    let b = &fly.body;
+    let mut pen = Pen { out, seed: b.seed };
+    // Closer to the eye when high up.
+    let grow = 1.0 + 0.09 * fly.z / b.size;
+    let l = b.size * grow;
+    let pick = (b.seed * 8.37).fract();
+    // Grey house flies, and now and then a greenbottle.
+    let green = pick > 0.65;
+    let (chest, belly, shine) = if green {
+        ([0.07, 0.34, 0.13], [0.09, 0.37, 0.12], 1.5)
+    } else {
+        let vary = 0.85 + 0.45 * pick;
+        (
+            tint([0.30, 0.29, 0.27], vary),
+            tint([0.34, 0.29, 0.20], vary),
+            0.35,
+        )
+    };
+    let leg_color = [0.085, 0.07, 0.06];
+    let eye_color = [0.36, 0.055, 0.03];
+
+    let (sin, cos) = fly.roll.sin_cos();
+    let at = |x: f32, y: f32, z: f32| {
+        // Leaning over lifts one side.
+        let (y, up) = (y * cos + (z - 0.15) * sin, (z - 0.15) * cos - y * sin);
+        let p = to_world(b.pos, b.heading, v2(x, y) * l);
+        (p, fly.z + (0.15 + up).max(0.01) * l)
+    };
+    let f = V2::from_angle(b.heading);
+
+    // Near the ground the legs reach down, in flight they are drawn in.
+    let near = (fly.z / (2.2 * b.size)).clamp(0.0, 1.0);
+    let tuck = near * near * (3.0 - 2.0 * near);
+    let rub = (fly.clock * 27.0).sin();
+    for (i, (leg, foot)) in b.gait.spec.legs.iter().zip(&b.gait.feet).enumerate() {
+        let row = i % 3;
+        let side = if i < 3 { -1.0 } else { 1.0 };
+        let home = leg.hip * (1.0 / b.size);
+        let hip = at(home.x, home.y, 0.11);
+        let rest = leg.rest * (1.0 / b.size);
+        let folded = [v2(0.40, 0.13), v2(0.03, 0.27), v2(-0.34, 0.19)][row];
+        let hang = rest.lerp(v2(folded.x, folded.y * side), tuck);
+        let pose = at(hang.x, hang.y, 0.05 * tuck);
+        let mut end = (foot.pos.lerp(pose.0, fly.air), mix(foot.z, pose.1, fly.air));
+        // Cleaning: the two feet slide along each other.
+        let (k, hold) = match row {
+            0 => (
+                fly.front.amount,
+                at(0.62 + 0.045 * rub * side, 0.022 * side, 0.08),
+            ),
+            2 => (
+                fly.rear.amount,
+                at(-0.60 + 0.05 * rub * side, 0.024 * side, 0.06),
+            ),
+            _ => (0.0, end),
+        };
+        end = (end.0.lerp(hold.0, k), mix(end.1, hold.1, k));
+        let inward = (hip.0 - end.0).norm();
+        let ankle = (end.0 + inward * (0.14 * l), end.1 + 0.035 * l);
+        let (femur, tibia) = [(0.20, 0.19), (0.21, 0.21), (0.25, 0.26)][row];
+        let side_dir = if row == 1 { -f } else { f.perp() * side };
+        let k = knee(hip, ankle, femur * l, tibia * l, side_dir, 0.7);
+        let hair = 0.03 * l;
+        pen.limb(hip, k, (0.027 * l, 0.020 * l), leg_color, CHITIN, hair);
+        pen.limb(k, ankle, (0.018 * l, 0.012 * l), leg_color, CHITIN, hair);
+        pen.limb(ankle, end, (0.011 * l, 0.009 * l), leg_color, CHITIN, 0.0);
+    }
+
+    // The head turns a little on its own, and nods while it is cleaned.
+    let nod = 0.012 * rub * fly.front.amount;
+    let turn = 0.10 * (fly.clock * 1.1).sin() * (fly.clock * 0.43).sin() * (1.0 - fly.air);
+    let head = |x: f32, y: f32, z: f32| {
+        let p = V2::from_angle(turn);
+        let (x, y) = (x * p.x - y * p.y, x * p.y + y * p.x);
+        at(0.335 + nod + x, y, z)
+    };
+    let look = b.heading + turn;
+    for side in [-1.0f32, 1.0] {
+        let (base, tip) = (
+            head(0.10, 0.025 * side, 0.17),
+            head(0.155, 0.045 * side, 0.15),
+        );
+        pen.limb(base, tip, (0.016 * l, 0.008 * l), leg_color, CHITIN, 0.0);
+    }
+
+    let tail = b.heading + (b.flex * 0.02).clamp(-0.15, 0.15);
+    let long = (0.235 * l, 0.172 * l * (0.75 + 0.25 * cos));
+    let hair = 0.045 * l;
+    pen.blob(
+        at(-0.215, 0.0, 0.14),
+        tail,
+        long,
+        0.10,
+        belly,
+        FLY_ABDOMEN,
+        hair,
+        shine,
+    );
+    pen.blob(
+        at(-0.045, 0.0, 0.20),
+        b.heading,
+        (0.075 * l, 0.085 * l),
+        0.0,
+        tint(chest, 0.8),
+        CHITIN,
+        hair,
+        shine,
+    );
+    pen.blob(
+        at(0.12, 0.0, 0.19),
+        b.heading,
+        (0.185 * l, 0.165 * l),
+        -0.05,
+        chest,
+        FLY_THORAX,
+        hair,
+        shine,
+    );
+    pen.blob(
+        head(0.03, 0.0, 0.17),
+        look,
+        (0.095 * l, 0.135 * l),
+        0.0,
+        [0.20, 0.18, 0.15],
+        CHITIN,
+        0.0,
+        0.4,
+    );
+    for side in [-1.0f32, 1.0] {
+        pen.blob(
+            head(0.035, 0.088 * side, 0.19),
+            look + 0.25 * side,
+            (0.095 * l, 0.074 * l),
+            0.0,
+            eye_color,
+            CHITIN,
+            0.0,
+            1.1,
+        );
+    }
+
+    // Wings last, as they lie on top. Angles are off the forward direction.
+    let twitch = ((fly.clock * 1.7 + b.seed).sin() - 0.96).max(0.0) * 5.0;
+    for side in [-1.0f32, 1.0] {
+        let hinge = at(0.10, 0.125 * side, 0.24);
+        let mut wing = |angle: f32, size: (f32, f32), color, material, seed: f32| {
+            let (half, wide) = (size.0 * l, size.1 * l);
+            let flat = V2::from_angle(angle);
+            // Foreshortened when leaning.
+            let dir = v2(flat.x, flat.y * side * cos).angle() + b.heading;
+            let mid = hinge.0 + V2::from_angle(dir) * half;
+            pen.seed = seed;
+            let c = (mid, hinge.1);
+            pen.blob(c, dir, (half, wide), 0.22, color, material, 0.0, 0.5);
+        };
+        if fly.spread < 0.6 {
+            let angle = 2.90 - 0.25 * twitch - 1.6 * fly.spread;
+            // The sign tells the shader which edge is the leading one.
+            wing(
+                angle,
+                (0.37, 0.145),
+                [0.62, 0.60, 0.55],
+                CLEAR_WING,
+                side * (1.0 + b.seed),
+            );
+        } else {
+            for n in 0..8 {
+                let sweep = n as f32 / 7.0;
+                let flicker = (fly.clock * 97.0 + n as f32 * 2.1 + side).sin();
+                wing(
+                    1.02 + 1.15 * sweep,
+                    (0.36, 0.135),
+                    tint([0.74, 0.73, 0.70], 0.9 + 0.25 * flicker),
+                    WING_BLUR,
+                    0.0,
+                );
+            }
         }
     }
 }

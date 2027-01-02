@@ -8,6 +8,7 @@ use std::f32::consts::TAU;
 use crate::anatomy;
 use crate::chain::{Chain, SECTIONS};
 use crate::collide::{self, Kind, Solid};
+use crate::fly::{self, Around, Fly};
 use crate::gait::Gait;
 use crate::math::*;
 use crate::worm::{Home, Ledge, Terrain, Worm};
@@ -161,7 +162,7 @@ pub struct Body {
 }
 
 impl Body {
-    fn new(size: f32, seed: f32, gait: Gait) -> Body {
+    pub fn new(size: f32, seed: f32, gait: Gait) -> Body {
         Body {
             pos: v2(-1e4, -1e4),
             heading: 0.0,
@@ -174,7 +175,7 @@ impl Body {
         }
     }
 
-    fn place(&mut self, pos: V2, heading: f32) {
+    pub fn place(&mut self, pos: V2, heading: f32) {
         self.pos = pos;
         self.heading = heading;
         self.speed = 0.0;
@@ -218,7 +219,7 @@ impl Body {
     }
 
     /// `response` is how quickly speed and turn rate follow their targets.
-    fn advance(&mut self, speed: f32, omega: f32, response: f32, dt: f32) {
+    pub fn advance(&mut self, speed: f32, omega: f32, response: f32, dt: f32) {
         let k = 1.0 - (-response * dt).exp();
         self.speed += (speed - self.speed) * k;
         self.omega += (omega - self.omega) * k;
@@ -241,12 +242,16 @@ pub struct Habit {
 }
 
 impl Habit {
-    fn start(&mut self, seconds: f32, side: f32) {
+    pub fn start(&mut self, seconds: f32, side: f32) {
         self.left = seconds;
         self.side = side;
     }
 
-    fn update(&mut self, dt: f32) {
+    pub fn stop(&mut self) {
+        self.left = 0.0;
+    }
+
+    pub fn update(&mut self, dt: f32) {
         self.left -= dt;
         let target = if self.left > 0.0 { 1.0 } else { 0.0 };
         self.amount += (target - self.amount) * (1.0 - (-9.0 * dt).exp());
@@ -367,6 +372,7 @@ pub struct World {
     /// Cockroaches first, then centipedes.
     pub runners: Vec<Runner>,
     pub worms: Vec<Worm>,
+    pub flies: Vec<Fly>,
     roach_count: usize,
     pub spiders: Vec<Spider>,
     pub time: f32,
@@ -391,6 +397,7 @@ pub struct Config {
     pub roaches: usize,
     pub centipedes: usize,
     pub worms: usize,
+    pub flies: usize,
     pub spiders: usize,
     pub scale: f32,
     pub warm: f32,
@@ -477,10 +484,17 @@ impl World {
                 Worm::new(len, rng.f() * 100.0, 1.0 + 9.0 * i as f32)
             })
             .collect();
+        let flies = (0..cfg.flies)
+            .map(|i| {
+                let size = 30.0 * cfg.scale * rng.range(0.88, 1.14);
+                Fly::new(size, rng.f() * 100.0, 2.0 + 7.0 * i as f32)
+            })
+            .collect();
         World {
             ants,
             runners,
             worms,
+            flies,
             roach_count: cfg.roaches,
             spiders,
             time: 0.0,
@@ -509,6 +523,17 @@ impl World {
 
     pub fn set_windows(&mut self, windows: Vec<Window>) {
         if windows != self.windows {
+            // A fly takes off when the window below it moves or goes away.
+            let below = |list: &[Window], p: V2| {
+                let window = list.iter().rev().find(|w| w.rect.contains(p, 0.0));
+                window.map(|w| (w.id, w.rect))
+            };
+            for fly in &mut self.flies {
+                let p = fly.body.pos;
+                if below(&self.windows, p) != below(&windows, p) {
+                    fly.startle(p);
+                }
+            }
             self.windows = windows;
             // Ants find a new route soon; those under way finish the old one.
             let soon = self.time + self.rng.range(2.0, 6.0);
@@ -529,6 +554,7 @@ impl World {
         self.step_runners(dt);
         self.step_worms(dt);
         self.step_ants(dt);
+        self.step_flies(dt);
         #[cfg(test)]
         if self.no_collisions {
             return;
@@ -537,7 +563,7 @@ impl World {
     }
 
     /// The bodies that can bump into each other. Owners are numbered ants,
-    /// runners, spiders, worms.
+    /// runners, spiders, worms, flies.
     fn solids(&self) -> Vec<Solid> {
         let still = |mood: &Mood| matches!(mood, Mood::Rest(_));
         let mut out = vec![];
@@ -623,6 +649,12 @@ impl World {
             }
             owner += 1;
         }
+        for f in &self.flies {
+            if f.grounded() {
+                add(owner, 0, f.body.solid(-0.38, 0.38, 0.17, Kind::Fly));
+            }
+            owner += 1;
+        }
         out
     }
 
@@ -632,9 +664,12 @@ impl World {
         let runners = self.ants.len();
         let spiders = runners + self.runners.len();
         let worms = spiders + self.spiders.len();
+        let flies = worms + self.worms.len();
         for (s, push) in solids.iter().zip(pushes) {
             let i = s.owner;
-            if i >= worms {
+            if i >= flies {
+                self.flies[i - flies].body.pushed(push, dt);
+            } else if i >= worms {
                 continue;
             } else if i >= spiders {
                 self.spiders[i - spiders].body.pushed(push, dt);
@@ -684,6 +719,62 @@ impl World {
         let worms = self.worms.iter().filter(|w| w.visible());
         out.extend(worms.map(|w| (w.outline()[1], w.len * 0.4)));
         out
+    }
+
+    fn step_flies(&mut self, dt: f32) {
+        if self.flies.is_empty() {
+            return;
+        }
+        let quota = quota(self.flies.len(), self.activity);
+        let occupied = self.occupied(usize::MAX);
+        let ants = self.ants.iter().filter(|a| a.visible());
+        let ants: Vec<V2> = ants.map(|a| a.body.pos).collect();
+        // Anything big that comes close, at the distance it is noticed.
+        let spiders = self.spiders.iter().filter(|s| s.visible());
+        let mut scary: Vec<(V2, f32)> = spiders.map(|s| (s.body.pos, s.body.size * 2.6)).collect();
+        for r in self.runners.iter().filter(|r| r.visible() && !r.hidden()) {
+            scary.extend(r.outline().iter().map(|&p| (p, r.body.size * 0.9)));
+        }
+        let mut flies = std::mem::take(&mut self.flies);
+        for i in 0..flies.len() {
+            let (pos, size) = (flies[i].body.pos, flies[i].body.size);
+            let others = flies.iter().enumerate().filter(|(j, _)| *j != i);
+            let others: Vec<V2> = others.filter_map(|(_, f)| f.claim()).collect();
+            let apart = |list: &[V2], p: V2, d: f32| list.iter().all(|&q| (q - p).len() > d);
+            let free = |p: V2| {
+                is_free(p, size, &occupied)
+                    && apart(&ants, p, 1.4 * size)
+                    && apart(&others, p, 3.0 * size)
+            };
+            let mut spot = self.inside_point();
+            for _ in 0..8 {
+                if free(spot) {
+                    break;
+                }
+                spot = self.inside_point();
+            }
+            let via = self.inside_point();
+            // In and out by an edge close by, not across the whole screen.
+            let near = if flies[i].visible() { pos } else { spot };
+            let exit = self.exit_near(near, fly::clearance(size));
+            let big = scary.iter().find(|&&(p, r)| (p - pos).len() < r);
+            // An ant has to bump into it.
+            let ant = || ants.iter().find(|&&p| (p - pos).len() < 0.75 * size);
+            let threat = big.map(|t| t.0).or_else(|| ant().copied());
+            let mut rng = std::mem::replace(&mut self.rng, Rng::new(0));
+            let around = Around {
+                spot,
+                via,
+                exit,
+                free: &free,
+                on_screen: &|p, margin| self.on_screen(p, margin),
+                threat,
+                leave: i >= quota,
+            };
+            flies[i].step(dt, &around, &mut rng);
+            self.rng = rng;
+        }
+        self.flies = flies;
     }
 
     fn step_worms(&mut self, dt: f32) {
@@ -1125,6 +1216,9 @@ impl World {
         }
         for w in self.worms.iter().filter(|w| w.visible()) {
             threats.extend(w.outline().map(|p| (p, w.len * 0.13, 0.0)));
+        }
+        for f in self.flies.iter().filter(|f| f.grounded()) {
+            threats.push((f.body.pos, f.body.size * 0.36, 0.0));
         }
         let quota = quota(self.ants.len(), self.activity);
 
@@ -1826,6 +1920,7 @@ mod tests {
             saver: false,
             centipedes: 0,
             worms: 0,
+            flies: 0,
             edge: 0.0,
         };
         let mut w = World::new(&cfg, 3);
@@ -1872,6 +1967,7 @@ mod tests {
             saver: false,
             centipedes: 3,
             worms: 0,
+            flies: 0,
             edge: 0.0,
         };
         let mut w = World::new(&cfg, 11);
@@ -1941,6 +2037,7 @@ mod tests {
             saver: false,
             centipedes: 0,
             worms: 0,
+            flies: 0,
             edge: 0.0,
         };
         let mut w = World::new(&cfg, 5);
@@ -1985,6 +2082,7 @@ mod tests {
             saver: false,
             centipedes: 0,
             worms: 0,
+            flies: 0,
             edge: 0.0,
         }
     }
@@ -2018,7 +2116,7 @@ mod tests {
         // Average number of clearly overlapping pairs per frame.
         let run = |off: bool| {
             let mut cfg = quick(60, 4, 3);
-            (cfg.centipedes, cfg.worms) = (3, 3);
+            (cfg.centipedes, cfg.worms, cfg.flies) = (3, 3, 4);
             let mut w = World::new(&cfg, 9);
             w.no_collisions = off;
             w.set_screens(vec![Rect {
@@ -2128,6 +2226,95 @@ mod tests {
     }
 
     #[test]
+    fn flies_come_walk_and_leave() {
+        let mut cfg = quick(40, 2, 1);
+        cfg.flies = 2;
+        let mut w = World::new(&cfg, 11);
+        let screen = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+        };
+        w.set_screens(vec![screen]);
+        let (mut landings, mut visits, mut ground, mut air, mut away) = (0, 0, 0, 0, 0);
+        let (mut jump, mut drop) = (0.0f32, 0.0f32);
+        let frames = 60 * 1200;
+        for _ in 0..frames {
+            let state = |f: &Fly| (f.visible(), f.grounded(), f.body.pos, f.z);
+            let before: Vec<_> = w.flies.iter().map(state).collect();
+            w.step(1.0 / 60.0);
+            for (f, (seen, stood, pos, z)) in w.flies.iter().zip(before) {
+                let size = f.body.size;
+                assert!(f.body.pos.x.is_finite() && f.body.heading.is_finite() && f.z >= 0.0);
+                if seen && f.visible() {
+                    jump = jump.max((f.body.pos - pos).len() / size);
+                    drop = drop.max((f.z - z).abs() / size);
+                }
+                // It comes and goes out of sight, shadow included.
+                if seen != f.visible() {
+                    assert!(!w.on_screen(f.body.pos, 7.0 * size));
+                }
+                if f.grounded() {
+                    assert!(w.on_screen(f.body.pos, 0.0));
+                }
+                landings += (!stood && f.grounded()) as usize;
+                visits += (!seen && f.visible()) as usize;
+                ground += f.grounded() as usize;
+                air += f.flying() as usize;
+                away += !f.visible() as usize;
+            }
+        }
+        let share = |n: usize| n as f32 / (2 * frames) as f32;
+        let (stay, flight) = (
+            ground as f32 / 60.0 / landings as f32,
+            air as f32 / 60.0 / (landings + visits) as f32,
+        );
+        println!(
+            "2 flies, 20 minutes: {visits} visits, {landings} landings of {stay:.1} s, \
+             flights of {flight:.1} s; walking {:.2}, flying {:.2}, away {:.2}; \
+             largest step {jump:.2} along, {drop:.2} up, in body lengths",
+            share(ground),
+            share(air),
+            share(away)
+        );
+        assert!(visits > 20 && landings + 2 >= visits && stay > 3.0);
+        assert!(flight < 3.0 && away > ground);
+        assert!(jump < 0.4 && drop < 0.4);
+    }
+
+    #[test]
+    fn flies_take_off_when_disturbed() {
+        let mut cfg = quick(0, 0, 0);
+        cfg.flies = 1;
+        let mut w = World::new(&cfg, 4);
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+        };
+        w.set_screens(vec![rect]);
+        w.set_windows(vec![Window { id: 1, rect }]);
+        let mut steps = 0;
+        while !w.flies[0].grounded() {
+            w.step(1.0 / 60.0);
+            steps += 1;
+            assert!(steps < 60 * 60);
+        }
+        w.set_windows(vec![]);
+        (0..15).for_each(|_| w.step(1.0 / 60.0));
+        assert!(w.flies[0].flying());
+        // With no room for it on battery it goes, and stays away.
+        w.set_activity(0.0);
+        (0..60 * 30).for_each(|_| w.step(1.0 / 60.0));
+        for _ in 0..60 * 120 {
+            w.step(1.0 / 60.0);
+            assert!(!w.flies[0].visible());
+        }
+    }
+
+    #[test]
     fn long_run_stays_sane() {
         let cfg = Config {
             ants: 40,
@@ -2140,6 +2327,7 @@ mod tests {
             saver: false,
             centipedes: 2,
             worms: 2,
+            flies: 2,
             edge: 0.0,
         };
         let mut w = World::new(&cfg, 7);

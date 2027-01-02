@@ -77,7 +77,11 @@ void main() {
         dist += (noise(v_pos * 2.4 / v_shape.y + seed) - 0.5) * v_shape.y * 0.55;
     }
 
+    bool wing = material == 10 || material == 11;
+
     if (u_pass == 2) {
+        // Nothing may shine through a clear wing.
+        if (wing) discard;
         // A thin light outline, strongest towards the light. It hardly shows
         // on bright windows but lifts the critters off dark ones.
         vec2 dir = v_axis * n.x + vec2(-v_axis.y, v_axis.x) * n.y;
@@ -93,6 +97,7 @@ void main() {
         float a = 1.0 - smoothstep(-blur, blur, dist);
         // Thin parts high above the surface cast fainter shadows.
         a *= radius / (radius + 0.35 * blur);
+        if (wing) a *= material == 10 ? 0.35 : 0.12;
         o_color = vec4(0.0, 0.0, 0.0, 0.55 * a);
         return;
     }
@@ -102,6 +107,7 @@ void main() {
 
     // Cockroaches are flat on top.
     if (material == 5 || material == 6 || material == 9) n.xy *= 0.6;
+    if (wing) n.xy *= 0.15;
     n = normalize(n);
     n = vec3(v_axis * n.x + vec2(-v_axis.y, v_axis.x) * n.y, n.z);
 
@@ -180,6 +186,38 @@ void main() {
         base = mix(base, base * 1.35, smoothstep(0.7, 0.95, y));
     }
 
+    float clear = 1.0;
+    if (material == 10) {
+        // Glassy wing: veins fan out from the hinge, the front edge is stout.
+        float y = q.y * sign(seed), x = q.x * 0.5 + 0.5;
+        float fan = y / (0.35 + 0.65 * x);
+        float line = 1.6 * max(u_px, 0.5) / radius;
+        float vein = 0.0;
+        for (int i = 0; i < 4; i++) {
+            float at = -0.62 + 0.42 * float(i) + 0.10 * x * x * float(i - 1);
+            vein = max(vein, smoothstep(line, 0.0, abs(fan - at)) * smoothstep(1.0, 0.8, x));
+        }
+        vein = max(vein, smoothstep(line, 0.0, abs(x - 0.58 - 0.15 * y)) * step(-0.62, fan) * step(fan, 0.22));
+        vein = max(vein, smoothstep(-1.5 * max(u_px, 0.4), 0.0, dist) * (y < 0.0 ? 1.0 : 0.55));
+        // A hint of rainbow, as on any thin film.
+        vec3 film = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + x * 7.0 + y * 4.0);
+        base = mix(base * (0.88 + 0.24 * film), vec3(0.13, 0.10, 0.07), vein);
+        clear = mix(0.34, 0.85, vein);
+    } else if (material == 11) {
+        clear = 0.14 * smoothstep(1.0, 0.3, length(q)) * smoothstep(-1.1, -0.3, q.x);
+    } else if (material == 12) {
+        // Four dark stripes along the back.
+        float y = abs(q.y);
+        float stripe = max(smoothstep(0.10, 0.05, abs(y - 0.18)), smoothstep(0.11, 0.05, abs(y - 0.52)));
+        base *= mix(1.0, 0.3, stripe * step(gloss, 1.0));
+    } else if (material == 13) {
+        // Dark midline, and darker rear edges on the segments.
+        float e = fract(q.x * 1.9 + 0.1 * q.y * q.y);
+        float dark = smoothstep(0.28, 0.0, e) * 0.5;
+        dark = max(dark, smoothstep(0.16, 0.05, abs(q.y)) * 0.65 * step(gloss, 1.0));
+        base *= 1.0 - dark;
+    }
+
     float diffuse = max(dot(n, LIGHT), 0.0);
     vec3 h = normalize(LIGHT + vec3(0.0, 0.0, 1.0));
     float ndh = max(dot(n, h), 0.0);
@@ -190,7 +228,7 @@ void main() {
 
     c *= dim;
 
-    float a = cover;
+    float a = cover * clear;
     if (hair > 0.0 && dist > -0.5) {
         float pitch = 1.5 * max(u_px, hair * 0.45);
         float cell = floor(hair_at / pitch);
